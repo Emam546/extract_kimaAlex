@@ -1,13 +1,12 @@
 import * as fs from "fs";
 import { JSDOM } from "jsdom";
-import { resolve } from "path";
 
 interface Product {
   arabicName: string;
   englishName: string;
   pricePerGram: string;
   currency: string;
-  weightGrams: string;
+  sizes: string;
   productUrl: string;
   imageUrl: string;
   sku: string;
@@ -28,6 +27,7 @@ interface ProductVariation {
   image?: VariationImage;
   weight?: string;
   weight_unit?: string;
+  display_price?: number;
   attributes?: Record<string, string>;
 }
 
@@ -52,7 +52,7 @@ const productColumns: Array<keyof Product> = [
   "englishName",
   "pricePerGram",
   "currency",
-  "weightGrams",
+  "sizes",
   "productUrl",
   "imageUrl",
   "sku",
@@ -100,37 +100,77 @@ function extractWeightGrams(text: string): number | null {
   return null;
 }
 
-function extractWeightFromVariation(variation: ProductVariation): number | null {
-  if (variation.weight && variation.weight_unit) {
-    const value = parseFloat(variation.weight);
-    if (Number.isFinite(value) && value > 0) {
-      const unit = variation.weight_unit.toLowerCase();
-      if (unit === "kg") return value * 1000;
-      if (unit === "g" || unit === "gm") return value;
-      if (unit === "lb" || unit === "lbs") return value * 453.592;
-      if (unit === "oz") return value * 28.3495;
-      return value;
+function extractSizes(variations: ProductVariation[]): string[] {
+  const sizes: string[] = [];
+  for (const v of variations) {
+    if (!v.attributes) continue;
+    for (const value of Object.values(v.attributes)) {
+      const trimmed = cleanTextGlobal(value);
+      if (trimmed && !sizes.includes(trimmed)) {
+        sizes.push(trimmed);
+      }
     }
   }
-
-  if (variation.attributes) {
-    const values = Object.values(variation.attributes).join(" ");
-    return extractWeightGrams(values);
-  }
-
-  return null;
+  return sizes;
 }
 
-function parsePriceNumber(priceStr: string): number | null {
-  const cleaned = priceStr.replace(/[^\d.,\-]/g, " ");
-  const tokens = cleaned.split(/[\s,]+/).filter(Boolean);
-  for (const token of tokens) {
-    const value = parseFloat(token.replace(",", "."));
-    if (Number.isFinite(value) && value > 0) {
-      return value;
+function cleanTextGlobal(value = ""): string {
+  return String(value)
+    .replace(/\u00a0/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function computePricePerGram(variations: ProductVariation[]): string | null {
+  const pricesPerGram: number[] = [];
+
+  for (const v of variations) {
+    if (v.display_price == null || v.display_price <= 0) continue;
+
+    let weightGrams: number | null = null;
+    if (v.weight && v.weight_unit) {
+      const val = parseFloat(v.weight);
+      if (Number.isFinite(val) && val > 0) {
+        const unit = v.weight_unit.toLowerCase();
+        if (unit === "kg") weightGrams = val * 1000;
+        else if (unit === "g" || unit === "gm") weightGrams = val;
+        else if (unit === "lb" || unit === "lbs") weightGrams = val * 453.592;
+        else if (unit === "oz") weightGrams = val * 28.3495;
+        else weightGrams = val;
+      }
+    }
+
+    if (weightGrams == null && v.attributes) {
+      weightGrams = extractWeightGrams(Object.values(v.attributes).join(" "));
+    }
+
+    if (weightGrams && weightGrams > 0) {
+      pricesPerGram.push(v.display_price / weightGrams);
     }
   }
-  return null;
+
+  if (pricesPerGram.length === 0) return null;
+
+  const avg = pricesPerGram.reduce((a, b) => a + b, 0) / pricesPerGram.length;
+  return avg.toFixed(4);
+}
+
+function extractAvailabilityFromCard(card: Element): string {
+  const selectors = [
+    ".stock",
+    ".availability",
+    ".wd-product-delivery",
+    ".product-status",
+    "[itemprop='availability']",
+  ];
+  for (const sel of selectors) {
+    const text = cleanTextGlobal(card.querySelector(sel)?.textContent || "");
+    if (text) return text;
+  }
+  if (card.classList.contains("instock")) return "In stock";
+  if (card.classList.contains("outofstock")) return "Out of stock";
+  if (card.classList.contains("onbackorder")) return "On backorder";
+  return "";
 }
 
 function initCsvFile(): void {
@@ -321,15 +361,6 @@ async function scrapeKimaTechAlexProducts(
     }
   };
 
-  const extractVariationAvailability = (
-    variation: ProductVariation,
-  ): string => {
-    if (!variation.availability_html) return "";
-    return cleanText(
-      parseHtml(variation.availability_html).body.textContent || "",
-    );
-  };
-
   const extractImageUrl = (
     card: Element,
     variations: ProductVariation[],
@@ -364,22 +395,24 @@ async function scrapeKimaTechAlexProducts(
     if (!product.productUrl) return product;
     try {
       const doc = await fetchHtmlDocument(product.productUrl);
-      const sku = cleanText(
+      const sku = cleanTextGlobal(
         doc.querySelector(".sku")?.textContent ||
           doc.querySelector("[itemprop='sku']")?.textContent ||
           "",
       );
-      const availability = cleanText(
+      const availability = cleanTextGlobal(
         doc.querySelector(".stock")?.textContent ||
           doc.querySelector(".availability")?.textContent ||
+          doc.querySelector("[itemprop='availability']")?.getAttribute("content") ||
+          doc.querySelector(".woocommerce-product-availability")?.textContent ||
           "",
       );
-      const category = cleanText(
+      const category = cleanTextGlobal(
         [...doc.querySelectorAll(".posted_in a, .product_meta a[rel='tag']")]
           .map((link) => link.textContent)
           .join(", "),
       );
-      const description = cleanText(
+      const description = cleanTextGlobal(
         doc.querySelector(".woocommerce-product-details__short-description")
           ?.textContent ||
           doc.querySelector("#tab-description")?.textContent ||
@@ -388,26 +421,12 @@ async function scrapeKimaTechAlexProducts(
           "",
       );
 
-      const weightFromPage = extractWeightGrams(
-        `${product.englishName} ${product.arabicName} ${description}`,
-      );
-      const weightGrams = product.weightGrams
-        ? Number(product.weightGrams)
-        : weightFromPage;
-      const priceValue = parsePriceNumber(product.pricePerGram);
-      const pricePerGram =
-        weightGrams && priceValue
-          ? (priceValue / weightGrams).toFixed(4)
-          : product.pricePerGram;
-
       return {
         ...product,
         sku: product.sku || sku,
         category: product.category || category,
         availability: product.availability || availability,
         description,
-        weightGrams: weightGrams ? String(weightGrams) : product.weightGrams,
-        pricePerGram,
       };
     } catch {
       return product;
@@ -432,7 +451,7 @@ async function scrapeKimaTechAlexProducts(
       );
       if (!productUrl || seenProducts.has(productUrl)) continue;
 
-      const name = cleanText(
+      const name = cleanTextGlobal(
         titleLink?.textContent || titleLink?.getAttribute("aria-label") || "",
       );
       const { arabicName, englishName } = splitProductName(name);
@@ -440,45 +459,32 @@ async function scrapeKimaTechAlexProducts(
       const { price, currency } = extractPrice(card);
 
       const variationSkus = variations
-        .map((v) => cleanText(v.sku || ""))
-        .filter(Boolean);
-      const variationAvailability = variations
-        .map(extractVariationAvailability)
+        .map((v) => cleanTextGlobal(v.sku || ""))
         .filter(Boolean);
 
-      const variationWeight = variations
-        .map(extractWeightFromVariation)
-        .find((w): w is number => w !== null && w > 0) || null;
-      const nameWeight = extractWeightGrams(`${englishName} ${arabicName}`);
-      const weightGrams = variationWeight || nameWeight;
-      const priceValue = parsePriceNumber(price);
-      const pricePerGram =
-        weightGrams && priceValue
-          ? (priceValue / weightGrams).toFixed(4)
-          : price;
+      const sizes = extractSizes(variations);
+      const pricePerGram = computePricePerGram(variations);
 
       const product: Product = {
         arabicName,
         englishName,
-        pricePerGram,
+        pricePerGram: pricePerGram || price,
         currency,
-        weightGrams: weightGrams ? String(weightGrams) : "",
+        sizes: sizes.join(", "),
         productUrl,
         imageUrl: extractImageUrl(card, variations, pageUrl),
-        sku: cleanText(
+        sku: cleanTextGlobal(
           card
             .querySelector("[data-product_sku]")
             ?.getAttribute("data-product_sku") ||
             [...new Set(variationSkus)].join(", "),
         ),
-        category: cleanText(
+        category: cleanTextGlobal(
           [...card.querySelectorAll(".wd-product-cats a, a[rel='tag']")]
             .map((link) => link.textContent)
             .join(", "),
         ),
-        availability:
-          cleanText([...new Set(variationAvailability)].join(", ")) ||
-          (card.classList.contains("instock") ? "In stock" : ""),
+        availability: extractAvailabilityFromCard(card),
         description: "",
       };
 
@@ -529,7 +535,8 @@ async function scrapeKimaTechAlexProducts(
       products.map((p) => ({
         Name: p.englishName || p.arabicName,
         PricePerGram: p.pricePerGram ? `${p.pricePerGram} ${p.currency}/g` : "N/A",
-        Weight: p.weightGrams ? `${p.weightGrams}g` : "N/A",
+        Sizes: p.sizes || "N/A",
+        Availability: p.availability || "N/A",
         SKU: p.sku,
       })),
     );
