@@ -11,7 +11,7 @@ interface Product {
   imageUrl: string;
   sku: string;
   category: string;
-  availability: string;
+  stock: string;
   description: string;
 }
 
@@ -28,6 +28,8 @@ interface ProductVariation {
   weight?: string;
   weight_unit?: string;
   display_price?: number;
+  stock_quantity?: number;
+  in_stock?: boolean;
   attributes?: Record<string, string>;
 }
 
@@ -57,7 +59,7 @@ const productColumns: Array<keyof Product> = [
   "imageUrl",
   "sku",
   "category",
-  "availability",
+  "stock",
   "description",
 ];
 
@@ -155,21 +157,46 @@ function computePricePerGram(variations: ProductVariation[]): string | null {
   return avg.toFixed(4);
 }
 
-function extractAvailabilityFromCard(card: Element): string {
-  const selectors = [
-    ".stock",
-    ".availability",
-    ".wd-product-delivery",
-    ".product-status",
-    "[itemprop='availability']",
-  ];
-  for (const sel of selectors) {
-    const text = cleanTextGlobal(card.querySelector(sel)?.textContent || "");
-    if (text) return text;
+function parseStockFromText(text: string): number | null {
+  const match = text.match(/(\d+)/);
+  if (match) {
+    const val = parseInt(match[1], 10);
+    if (Number.isFinite(val) && val >= 0) return val;
   }
-  if (card.classList.contains("instock")) return "In stock";
-  if (card.classList.contains("outofstock")) return "Out of stock";
-  if (card.classList.contains("onbackorder")) return "On backorder";
+  return null;
+}
+
+function extractStockFromVariations(variations: ProductVariation[]): string {
+  if (variations.length === 0) return "";
+
+  let total = 0;
+  let hasStockData = false;
+
+  for (const v of variations) {
+    if (v.stock_quantity != null && v.stock_quantity >= 0) {
+      total += v.stock_quantity;
+      hasStockData = true;
+    }
+  }
+
+  if (hasStockData) return String(total);
+
+  for (const v of variations) {
+    if (v.availability_html) {
+      const text = cleanTextGlobal(
+        new JSDOM(`<body>${v.availability_html}</body>`).window.document.body.textContent || "",
+      );
+      const num = parseStockFromText(text);
+      if (num != null) return String(num);
+    }
+  }
+
+  const allInStock = variations.every((v) => v.in_stock === true);
+  if (allInStock) return "In stock";
+
+  const allOutOfStock = variations.every((v) => v.in_stock === false);
+  if (allOutOfStock) return "Out of stock";
+
   return "";
 }
 
@@ -400,13 +427,15 @@ async function scrapeKimaTechAlexProducts(
           doc.querySelector("[itemprop='sku']")?.textContent ||
           "",
       );
-      const availability = cleanTextGlobal(
+      const stockText = cleanTextGlobal(
         doc.querySelector(".stock")?.textContent ||
           doc.querySelector(".availability")?.textContent ||
           doc.querySelector("[itemprop='availability']")?.getAttribute("content") ||
           doc.querySelector(".woocommerce-product-availability")?.textContent ||
           "",
       );
+      const stockFromPage =
+        product.stock || parseStockFromText(stockText)?.toString() || "";
       const category = cleanTextGlobal(
         [...doc.querySelectorAll(".posted_in a, .product_meta a[rel='tag']")]
           .map((link) => link.textContent)
@@ -425,7 +454,7 @@ async function scrapeKimaTechAlexProducts(
         ...product,
         sku: product.sku || sku,
         category: product.category || category,
-        availability: product.availability || availability,
+        stock: stockFromPage,
         description,
       };
     } catch {
@@ -484,7 +513,7 @@ async function scrapeKimaTechAlexProducts(
             .map((link) => link.textContent)
             .join(", "),
         ),
-        availability: extractAvailabilityFromCard(card),
+        stock: extractStockFromVariations(variations),
         description: "",
       };
 
@@ -536,7 +565,7 @@ async function scrapeKimaTechAlexProducts(
         Name: p.englishName || p.arabicName,
         PricePerGram: p.pricePerGram ? `${p.pricePerGram} ${p.currency}/g` : "N/A",
         Sizes: p.sizes || "N/A",
-        Availability: p.availability || "N/A",
+        Stock: p.stock || "N/A",
         SKU: p.sku,
       })),
     );
