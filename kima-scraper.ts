@@ -26,6 +26,9 @@ interface ProductVariation {
   sku?: string;
   availability_html?: string;
   image?: VariationImage;
+  weight?: string;
+  weight_unit?: string;
+  attributes?: Record<string, string>;
 }
 
 interface ProductNameParts {
@@ -76,13 +79,14 @@ const CSV_FILENAME = "kimatechalex-products.csv";
 
 function extractWeightGrams(text: string): number | null {
   const normalized = text.replace(/,/g, ".");
-  const patterns: Array<{ re: RegExp; toGrams: (m: number) => number }> = [
-    { re: /(\d+(?:\.\d+)?)\s*(?:kg|كيلو)/i, toGrams: (n) => n * 1000 },
-    { re: /(\d+(?:\.\d+)?)\s*(?:g|gm|gms|gram|grams|غرام)/i, toGrams: (n) => n },
-    { re: /(\d+(?:\.\d+)?)\s*(?:l|ltr|ltrs|liter|litres|litr)/i, toGrams: (n) => n * 1000 },
-    { re: /(\d+(?:\.\d+)?)\s*(?:ml|مل)/i, toGrams: (n) => n },
-    { re: /(\d+(?:\.\d+)?)\s*(?:oz|ounce)/i, toGrams: (n) => n * 28.3495 },
-    { re: /(\d+(?:\.\d+)?)\s*(?:lb|lbs|pound)/i, toGrams: (n) => n * 453.592 },
+  const patterns: Array<{ re: RegExp; toGrams: (n: number) => number }> = [
+    { re: /(\d+(?:\.\d+)?)\s*(?:kg|كيلو)\b/i, toGrams: (n) => n * 1000 },
+    { re: /(\d+(?:\.\d+)?)\s*(?:gm|gms|gram|grams|غرام)\b/i, toGrams: (n) => n },
+    { re: /(\d+(?:\.\d+)?)\s*g\b/i, toGrams: (n) => n },
+    { re: /(\d+(?:\.\d+)?)\s*(?:l|ltr|ltrs|liter|litres|litr)\b/i, toGrams: (n) => n * 1000 },
+    { re: /(\d+(?:\.\d+)?)\s*(?:ml|مل)\b/i, toGrams: (n) => n },
+    { re: /(\d+(?:\.\d+)?)\s*(?:oz|ounce)\b/i, toGrams: (n) => n * 28.3495 },
+    { re: /(\d+(?:\.\d+)?)\s*(?:lb|lbs|pound)\b/i, toGrams: (n) => n * 453.592 },
   ];
   for (const { re, toGrams } of patterns) {
     const match = normalized.match(re);
@@ -93,6 +97,27 @@ function extractWeightGrams(text: string): number | null {
       }
     }
   }
+  return null;
+}
+
+function extractWeightFromVariation(variation: ProductVariation): number | null {
+  if (variation.weight && variation.weight_unit) {
+    const value = parseFloat(variation.weight);
+    if (Number.isFinite(value) && value > 0) {
+      const unit = variation.weight_unit.toLowerCase();
+      if (unit === "kg") return value * 1000;
+      if (unit === "g" || unit === "gm") return value;
+      if (unit === "lb" || unit === "lbs") return value * 453.592;
+      if (unit === "oz") return value * 28.3495;
+      return value;
+    }
+  }
+
+  if (variation.attributes) {
+    const values = Object.values(variation.attributes).join(" ");
+    return extractWeightGrams(values);
+  }
+
   return null;
 }
 
@@ -363,8 +388,12 @@ async function scrapeKimaTechAlexProducts(
           "",
       );
 
-      const weightSource = `${product.englishName} ${product.arabicName} ${description}`;
-      const weightGrams = extractWeightGrams(weightSource);
+      const weightFromPage = extractWeightGrams(
+        `${product.englishName} ${product.arabicName} ${description}`,
+      );
+      const weightGrams = product.weightGrams
+        ? Number(product.weightGrams)
+        : weightFromPage;
       const priceValue = parsePriceNumber(product.pricePerGram);
       const pricePerGram =
         weightGrams && priceValue
@@ -417,8 +446,11 @@ async function scrapeKimaTechAlexProducts(
         .map(extractVariationAvailability)
         .filter(Boolean);
 
-      const weightSource = `${englishName} ${arabicName}`;
-      const weightGrams = extractWeightGrams(weightSource);
+      const variationWeight = variations
+        .map(extractWeightFromVariation)
+        .find((w): w is number => w !== null && w > 0) || null;
+      const nameWeight = extractWeightGrams(`${englishName} ${arabicName}`);
+      const weightGrams = variationWeight || nameWeight;
       const priceValue = parsePriceNumber(price);
       const pricePerGram =
         weightGrams && priceValue
